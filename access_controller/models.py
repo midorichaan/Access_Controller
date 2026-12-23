@@ -139,7 +139,7 @@ class SecurityAuditLog(models.Model):
                     decode_responses=True,
                     socket_timeout=1.0,
                 )
-                r.delete(f"block:{self.ip_address}")
+                r.delete(f"block:{self.ip_address}", f"rate:{self.ip_address}")  # 改良版: 回数も消す
             except Exception as e:
                 logger.warning(f"Failed to clear Redis block key for {self.ip_address}: {e}")
 

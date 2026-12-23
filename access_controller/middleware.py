@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import redis as red
 from django.conf import settings
@@ -7,17 +8,37 @@ from .models import SecurityAuditLog, AccessControlConfig
 
 logger = logging.getLogger(__name__)
 
-# Redis コネクションプール設定（タイムアウト付き）
+# Redis コネクションプール設定
+# 改良版: タイムアウトを短くし、Redis停止時の遅延を最大0.1秒に抑える
+_TIMEOUT = getattr(settings, 'ACCESS_CONTROLLER_REDIS_TIMEOUT', 0.1)
 redis_pool = red.ConnectionPool(
     host=getattr(settings, 'REDIS_HOST', 'localhost'),
     port=getattr(settings, 'REDIS_PORT', 6379),
     db=getattr(settings, 'REDIS_DB', 0),
     password=getattr(settings, 'REDIS_PASSWORD', None) or None,
     decode_responses=True,
-    socket_timeout=1.0,
-    socket_connect_timeout=1.0,
+    socket_timeout=_TIMEOUT,
+    socket_connect_timeout=_TIMEOUT,
 )
 redis_client = red.Redis(connection_pool=redis_pool)
+
+# 改良版: ブロック確認・パターン一致の登録・回数の加算を、Redisへの1回の問い合わせで不可分に行う
+# 戻り値: {判定, 理由}  判定は blocked(ブロック中) / new_block(今回ブロック) / allow
+JUDGE_LUA = """
+if redis.call('EXISTS', KEYS[1]) == 1 then return {'blocked', ''} end
+if ARGV[1] == '1' then
+  redis.call('SET', KEYS[1], '1', 'EX', ARGV[4])
+  return {'new_block', 'pattern'}
+end
+local n = redis.call('INCR', KEYS[2])
+if n == 1 then redis.call('EXPIRE', KEYS[2], ARGV[3]) end
+if n > tonumber(ARGV[2]) then
+  redis.call('SET', KEYS[1], '1', 'EX', ARGV[4])
+  return {'new_block', 'rate:' .. n}
+end
+return {'allow', ''}
+"""
+judge = redis_client.register_script(JUDGE_LUA)
 
 
 class AccessControllerMiddleware:
@@ -54,11 +75,13 @@ class AccessControllerMiddleware:
         manual_block_ips = set(config.get_manual_block_ips_list())
         if ip in permanent_ban_ips or ip in manual_block_ips:
             reason = 'Permanent Ban' if ip in permanent_ban_ips else 'Manual Block'
-            self._record_security_log(
-                ip=ip,
-                path=path,
-                reason=reason
-            )
+            # 改良版: アクセスのたびにDBへ書き込まないよう、1時間に1回だけ記録する
+            try:
+                first = redis_client.set(f"banlog:{ip}", "1", nx=True, ex=3600)
+            except red.RedisError:
+                first = False
+            if first:
+                self._record_security_log(ip=ip, path=path, reason=reason)
             return render(
                 request,
                 '403.html',
@@ -66,65 +89,48 @@ class AccessControllerMiddleware:
                 status=403
             )
 
+        # 改良版: 大文字小文字を区別せずに、即時ブロックのパターンと照合する
+        lowered = path.lower()
+        matched = next((p for p in config.get_block_patterns_list() if p.lower() in lowered), None)
+
         try:
-            # --- 【ステップ1】ブロック中（ブラックリスト入り）のIPかチェック ---
-            if redis_client.exists(f"block:{ip}"):
+            verdict, reason = judge(
+                keys=[f"block:{ip}", f"rate:{ip}"],
+                args=[1 if matched else 0, config.rate_limit_max, config.rate_limit_window, config.block_duration],
+            )
+            if verdict == 'blocked':
                 return render(
                     request,
                     '403.html',
                     {'error_message': '不審なアクティビティが検出されたため、一時的にお使いのIPアドレスからのアクセスを制限しています。'},
                     status=403
                 )
-
-            # --- 【ステップ2】即死URLルール（悪意あるスキャン）の検知 ---
-            block_patterns = config.get_block_patterns_list()
-            for pattern in block_patterns:
-                if pattern in path:
-                    # 悪意あるアクセスと即座に判定し、IPをブロックリストに登録
-                    redis_client.setex(f"block:{ip}", config.block_duration, "1")
-                    self._record_security_log(
-                        ip=ip,
-                        path=path,
-                        reason=f"Instant Block Pattern: {pattern}"
-                    )
-                    return render(
-                        request,
-                        '403.html',
-                        {'error_message': '不正なアクセスパターンが検出されたため、アクセスを遮断しました。'},
-                        status=403
-                    )
-
-            # --- 【ステップ3】レートリミット（アクセス頻度制限）のチェック ---
-            rate_key = f"rate:{ip}"
-            current_count = redis_client.get(rate_key)
-
-            if current_count is None:
-                # 初回アクセス時はキーを作成し、有効期限を設定
-                redis_client.setex(rate_key, config.rate_limit_window, 1)
-            else:
-                count = int(current_count)
-                if count >= config.rate_limit_max:
-                    # 閾値を超えた場合、ボット・DoSとみなしてブロックリストに登録
-                    redis_client.setex(f"block:{ip}", config.block_duration, "1")
-                    self._record_security_log(
-                        ip=ip,
-                        path=path,
-                        reason=f"Rate Limit Exceeded ({count}/{config.rate_limit_window}s)"
-                    )
-                    response = render(
-                        request,
-                        '429.html',
-                        {
-                            'retry_after': config.block_duration,
-                            'error_message': f'短時間に多数のリクエストが送信されました。{config.block_duration} 秒ほど時間を空けてから再度お試しください。'
-                        },
-                        status=429
-                    )
-                    response['Retry-After'] = str(config.block_duration)
-                    return response
-                else:
-                    # カウントを+1
-                    redis_client.incr(rate_key)
+            if verdict == 'new_block' and reason == 'pattern':
+                self._record_security_log(ip=ip, path=path, reason=f"Instant Block Pattern: {matched}")
+                return render(
+                    request,
+                    '403.html',
+                    {'error_message': '不正なアクセスパターンが検出されたため、アクセスを遮断しました。'},
+                    status=403
+                )
+            if verdict == 'new_block':
+                count = reason.split(':')[1]
+                self._record_security_log(
+                    ip=ip,
+                    path=path,
+                    reason=f"Rate Limit Exceeded ({count}/{config.rate_limit_window}s)"
+                )
+                response = render(
+                    request,
+                    '429.html',
+                    {
+                        'retry_after': config.block_duration,
+                        'error_message': f'短時間に多数のリクエストが送信されました。{config.block_duration} 秒ほど時間を空けてから再度お試しください。'
+                    },
+                    status=429
+                )
+                response['Retry-After'] = str(config.block_duration)
+                return response
 
         except (red.ConnectionError, red.TimeoutError, red.RedisError) as e:
             # Redis停止時でもシステム全体がダウンしないようフェイルオープン
@@ -150,11 +156,19 @@ class AccessControllerMiddleware:
 
     def get_client_ip(self, request):
         """
-        リクエストからクライアントIPを取得するヘルパー関数
+        改良版: 直前の接続元が信頼できるプロキシ(Nginx)の場合だけ、X-Real-IPを採用する。
+        X-Forwarded-Forの先頭は利用者が書き換えられるため使わない。
+        Cloudflare経由の場合は、Nginxのreal_ipモジュールで CF-Connecting-IP を復元して X-Real-IP に渡す。
         """
-        x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded_for:
-            ip = x_forwarded_for.split(',')[0].strip()
-        else:
-            ip = request.META.get('REMOTE_ADDR', '0.0.0.0')
-        return ip
+        remote = request.META.get('REMOTE_ADDR', '0.0.0.0')
+        trusted = getattr(settings, 'ACCESS_CONTROLLER_TRUSTED_PROXIES', ['127.0.0.1', '::1'])
+        header = getattr(settings, 'ACCESS_CONTROLLER_IP_HEADER', 'HTTP_X_REAL_IP')
+        if remote in trusted:
+            cand = (request.META.get(header) or '').strip()
+            if cand:
+                try:
+                    # 不正な値(空・文字列・複数IPなど)で例外にならないよう検証する
+                    return str(ipaddress.ip_address(cand))
+                except ValueError:
+                    logger.warning("Invalid client IP in %s: %r", header, cand[:64])
+        return remote
